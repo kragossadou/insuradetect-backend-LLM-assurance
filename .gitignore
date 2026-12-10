@@ -1,0 +1,8 @@
+# Folder
+.vscode/
+data/
+__pycache__/
+
+# Files
+.env
+pre_extra.py

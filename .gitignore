@@ -1,0 +1,7 @@
+# Folder
+data/
+out/
+other/
+
+# Files
+.env

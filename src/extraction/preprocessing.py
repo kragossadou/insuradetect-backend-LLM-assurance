@@ -125,4 +125,8 @@ def preprocess_all() -> list[dict]:
 
 
 if __name__ == "__main__":
+<<<<<<< HEAD
     preprocess_all()
+=======
+    preprocess_all()
+>>>>>>> a9834efee25ceb884d013b38979e36cbaf747fc9

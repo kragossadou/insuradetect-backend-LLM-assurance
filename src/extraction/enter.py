@@ -5,9 +5,14 @@ import json
 import hashlib
 from pypdf import PdfReader
 
+<<<<<<< HEAD
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 PDF_DIR = PROJECT_ROOT / "data"
+=======
+BASE_DIR = Path(__file__).resolve().parents[2]
+PDF_DIR = BASE_DIR / "data"
+>>>>>>> a9834efee25ceb884d013b38979e36cbaf747fc9
 RAW_DIR = PDF_DIR / "raw-text"
 RAW_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -72,4 +77,8 @@ def extract_all_pdfs(source_dir: Path = PDF_DIR) -> list[dict]:
 
 
 if __name__ == "__main__":
+<<<<<<< HEAD
     extract_all_pdfs()
+=======
+    extract_all_pdfs()
+>>>>>>> a9834efee25ceb884d013b38979e36cbaf747fc9

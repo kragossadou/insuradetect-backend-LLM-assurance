@@ -1,0 +1,11 @@
+services:
+  insurafraud:
+    build: .
+    env_file: .env
+    ports: ["8000:8000"]
+    volumes: ["./artifacts:/srv/artifacts:ro"]   # si MODEL_LOCAL_PATH=/srv/artifacts/model_bundle.joblib
+  prometheus:
+    image: prom/prometheus:latest
+    volumes: ["./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["9090:9090"]
+    depends_on: [insurafraud]

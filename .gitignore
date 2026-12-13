@@ -1,17 +1,13 @@
-# Folder
-<<<<<<< HEAD
-data/
-out/
-other/
-
 # Files
 .env
-=======
-.vscode/
-data/
 __pycache__/
+*.pyc
+artifacts/
+out/
+.pytest_cache/
 
-# Files
-.env
-pre_extra.py
->>>>>>> a9834efee25ceb884d013b38979e36cbaf747fc9
+# Folders
+artifacts/
+models/
+data/
+extractors/

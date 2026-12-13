@@ -41,6 +41,11 @@ REPORT_LATENCY = Histogram("insurafraud_report_generation_duration_seconds", "Du
 ANALYSES = Counter("insurafraud_analyses_total", "Analyses complètes", ["status"])  # success|invalid_report|error
 ANALYSIS_LATENCY = Histogram("insurafraud_analysis_duration_seconds", "Durée d'une analyse complète", buckets=_SLOW_BUCKETS)
 
+# --- Base de données ---------------------------------------------------------------
+DB_WRITES = Counter("insurafraud_db_writes_total", "Sauvegardes de prédictions en base", ["status"])
+DB_WRITE_LATENCY = Histogram("insurafraud_db_write_duration_seconds", "Durée d'une sauvegarde", buckets=_FAST_BUCKETS)
+DATABASE_UP = Gauge("insurafraud_database_up", "1 si la base PostgreSQL est utilisable")
+
 # --- Modèle ----------------------------------------------------------------------
 MODEL_LOADED = Gauge("insurafraud_model_loaded", "1 si le modèle est chargé")
 MODEL_INFO = Gauge("insurafraud_model_info", "Modèle actif", ["name", "source"])

@@ -211,6 +211,28 @@ class AnalysisResponse(BaseModel):
     explanation: ExplanationResponse
 
 
+class DashboardItem(BaseModel):
+    request_id: str
+    dossier_id: str | None
+    categorie: str | None
+    sous_type: str | None
+    region: str | None
+    montant_declare: float | None
+    predicted_label: RiskLabel
+    risk_level: str
+    confidence: float
+    requires_manual_review: bool
+    created_at: str | None
+    variables: ReportVariables          # permet de demander /report sur ce dossier
+
+
+class DashboardSummary(BaseModel):
+    database: str                       # ok | disabled | error
+    total: int
+    by_risk: dict[str, int]
+    attention: list[DashboardItem]
+
+
 class ErrorBody(BaseModel):
     code: str
     message: str

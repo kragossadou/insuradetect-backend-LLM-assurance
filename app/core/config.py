@@ -2,6 +2,7 @@
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -39,6 +40,22 @@ class Settings(BaseSettings):
     review_all_high: bool = True         # risque élevé -> validation humaine
 
     max_upload_mb: int = 10
+
+    # Base PostgreSQL (sauvegarde de chaque prédiction pour les futurs entraînements). Vide = désactivée.
+    database_url: str | None = None
+    db_pool_size: int = 5
+    db_retry_seconds: float = 30.0
+
+    @field_validator("database_url", mode="after")
+    @classmethod
+    def _normalize_db_url(cls, v):
+        """Render/Heroku fournissent « postgres:// » : SQLAlchemy + psycopg 3 attendent « postgresql+psycopg:// »."""
+        if not v:
+            return None
+        for prefix in ("postgres://", "postgresql://"):
+            if v.startswith(prefix):
+                return "postgresql+psycopg://" + v[len(prefix):]
+        return v
 
     @property
     def cors_origin_list(self) -> list[str]:

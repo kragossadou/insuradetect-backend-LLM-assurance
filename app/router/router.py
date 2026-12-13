@@ -1,7 +1,7 @@
 """Endpoints de l'API InsuraFraud."""
 import time
 
-from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Query, Request, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
@@ -16,7 +16,7 @@ from app.output.output import (
 )
 from app.report.report_generator import build_report_pdf
 from app.schemas.schemas import (
-    AnalysisResponse, ErrorResponse, ExtractionSummary, ExplainRequest, ExplanationResponse, ExtractionResponse, PredictionRequest,
+    AnalysisResponse, DashboardSummary, ErrorResponse, ExtractionSummary, ExplainRequest, ExplanationResponse, ExtractionResponse, PredictionRequest,
     PredictionResponse, ReportRequest, ReportVariables, ensure_valid_report,
 )
 
@@ -41,16 +41,17 @@ async def _read_pdf(file: UploadFile, container: Container) -> bytes:
     return data
 
 
-def _predict(container: Container, variables: ReportVariables):
+def _predict(container: Container, variables: ReportVariables, record: bool = True):
     ensure_valid_report(variables)
     X = container.transformer.from_variables(variables)
-    result = container.predictor.predict(X)
+    result = container.predictor.predict(X, record=record)
     bundle = container.registry.get()
     response = build_prediction_response(request_id=request_id_ctx.get() or "", variables=variables, result=result,
                                          model_name=bundle.name, model_source=bundle.source)
-    emit(Event.PREDICTION_DONE, dossier_id=variables.id, risk_level=result.label,
-         confidence=round(result.confidence, 3), probabilities=response.probabilities)
-    if result.needs_review:
+    if record:
+        emit(Event.PREDICTION_DONE, dossier_id=variables.id, risk_level=result.label,
+             confidence=round(result.confidence, 3), probabilities=response.probabilities)
+    if record and result.needs_review:
         emit(Event.MANUAL_REVIEW_REQUIRED, level="warning", dossier_id=variables.id, reasons=result.review_reasons)
     return X, response
 
@@ -71,6 +72,12 @@ def _analyze(container: Container, variables: ReportVariables, top_k: int, extra
                             explanation=explanation)
 
 
+def _save(container: Container, source: str, response, explanation=None, extraction=None) -> None:
+    """Sauvegarde PostgreSQL exécutée APRÈS l'envoi de la réponse (tâche d'arrière-plan)."""
+    container.store.save(request_id=response.request_id, source=source, variables=response.variables,
+                         prediction=response, explanation=explanation, extraction=extraction)
+
+
 async def _extract(file: UploadFile, container: Container):
     data = await _read_pdf(file, container)
     try:
@@ -86,7 +93,7 @@ async def _extract(file: UploadFile, container: Container):
 # ------------------------------------------------------------------ endpoint principal
 @api.post("/analyze", response_model=AnalysisResponse, responses=ERRORS, tags=["Analyse (endpoint principal)"],
           summary="PDF -> extraction + prédiction + explication (tout-en-un)")
-async def analyze_pdf(file: UploadFile = File(...), top_k: int = Query(8, ge=1, le=20),
+async def analyze_pdf(background: BackgroundTasks, file: UploadFile = File(...), top_k: int = Query(8, ge=1, le=20),
                       container: Container = Depends(get_container)):
     """L'utilisateur téléverse le rapport ; les étapes (extraction, validation, prédiction, SHAP, LIME)
     s'enchaînent en arrière-plan. Pour obtenir le PDF d'aide à la décision, envoyer ensuite
@@ -99,6 +106,7 @@ async def analyze_pdf(file: UploadFile = File(...), top_k: int = Query(8, ge=1, 
                                     pages=result.pages)
         response = await run_in_threadpool(_analyze, container, result.variables, top_k, summary)
         status = "success"
+        background.add_task(_save, container, "pdf", response.prediction, response.explanation, response.extraction)
         emit(Event.ANALYSIS_DONE, dossier_id=result.variables.id, risk_level=response.prediction.predicted_label.value,
              duration_ms=round((time.perf_counter() - start) * 1000))
         return response
@@ -112,11 +120,12 @@ async def analyze_pdf(file: UploadFile = File(...), top_k: int = Query(8, ge=1, 
 
 @api.post("/analyze/variables", response_model=AnalysisResponse, responses=ERRORS, tags=["Analyse (endpoint principal)"],
           summary="Variables JSON -> prédiction + explication (tout-en-un)")
-def analyze_variables(body: ExplainRequest, container: Container = Depends(get_container)):
+def analyze_variables(body: ExplainRequest, background: BackgroundTasks, container: Container = Depends(get_container)):
     start, status = time.perf_counter(), "error"
     try:
         response = _analyze(container, body.variables, body.top_k, None)
         status = "success"
+        background.add_task(_save, container, "json", response.prediction, response.explanation, None)
         return response
     except InvalidReportError:
         status = "invalid_report"
@@ -135,22 +144,26 @@ async def extract(file: UploadFile = File(...), container: Container = Depends(g
 
 
 @api.post("/predict", response_model=PredictionResponse, responses=ERRORS, tags=["Étapes séparées"], summary="PDF -> prédiction du risque")
-async def predict_pdf(file: UploadFile = File(...), container: Container = Depends(get_container)):
+async def predict_pdf(background: BackgroundTasks, file: UploadFile = File(...), container: Container = Depends(get_container)):
     await run_in_threadpool(container.registry.get)  # 503 immédiat (avec rechargement auto) avant Cohere
     result = await _extract(file, container)
     _, response = await run_in_threadpool(_predict, container, result.variables)
+    background.add_task(_save, container, "pdf", response, None,
+                        ExtractionSummary(variables_found=result.found, variables_required=MIN_VARIABLES_REQUIRED, pages=result.pages))
     return response
 
 
 @api.post("/predict/variables", response_model=PredictionResponse, responses=ERRORS, tags=["Étapes séparées"],
           summary="Variables JSON -> prédiction du risque")
-def predict_variables(body: PredictionRequest, container: Container = Depends(get_container)):
-    return _predict(container, body.variables)[1]
+def predict_variables(body: PredictionRequest, background: BackgroundTasks, container: Container = Depends(get_container)):
+    response = _predict(container, body.variables)[1]
+    background.add_task(_save, container, "json", response)
+    return response
 
 
 @api.post("/explain", response_model=ExplanationResponse, responses=ERRORS, tags=["Étapes séparées"], summary="Explication SHAP / LIME")
 def explain(body: ExplainRequest, container: Container = Depends(get_container)):
-    X, prediction = _predict(container, body.variables)
+    X, prediction = _predict(container, body.variables, record=False)
     shap, lime, warnings = container.explainer.explain(X, prediction.predicted_label.value, body.method, body.top_k)
     emit(Event.EXPLANATION_DONE, dossier_id=body.variables.id, method=body.method, warnings=warnings)
     return build_explanation_response(request_id=prediction.request_id, variables=body.variables,
@@ -159,7 +172,7 @@ def explain(body: ExplainRequest, container: Container = Depends(get_container))
 
 @api.post("/report", tags=["Rapport PDF"], responses={200: {"content": {"application/pdf": {}}}, **ERRORS}, summary="Rapport PDF d'aide à la décision")
 def report(body: ReportRequest, container: Container = Depends(get_container)):
-    X, prediction = _predict(container, body.variables)
+    X, prediction = _predict(container, body.variables, record=False)
     shap, lime, warnings = container.explainer.explain(X, prediction.predicted_label.value, "both", body.top_k)
     explanation = build_explanation_response(request_id=prediction.request_id, variables=body.variables,
                                              label=prediction.predicted_label.value, shap=shap, lime=lime, warnings=warnings)
@@ -167,6 +180,14 @@ def report(body: ReportRequest, container: Container = Depends(get_container)):
     emit(Event.REPORT_GENERATED, dossier_id=body.variables.id, size_kb=round(len(pdf) / 1024, 1))
     name = f"rapport-{body.variables.id or 'dossier'}.pdf"
     return Response(pdf, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+# ------------------------------------------------------------------ tableau de bord (données PostgreSQL)
+@api.get("/dashboard/summary", response_model=DashboardSummary, tags=["Tableau de bord"],
+         summary="Totaux par niveau de risque + dossiers nécessitant une attention particulière")
+def dashboard_summary(limit: int = Query(10, ge=1, le=50), container: Container = Depends(get_container)):
+    """Alimente la « Vue d'ensemble ». Si la base est désactivée ou indisponible, `database` le dit et les totaux sont à 0."""
+    return container.store.summary(limit)
 
 
 # ------------------------------------------------------------------ infrastructure
@@ -178,7 +199,11 @@ def health():
 @infra.get("/ready", summary="Readiness : modèle chargé ? (détaille le motif en cas d'échec)")
 def ready(container: Container = Depends(get_container)):
     bundle = container.registry.get()  # tente un rechargement si le modèle manque ; sinon 503 + motif dans « details »
-    return {"status": "ready", "model": bundle.name, "source": bundle.source, "classes": bundle.classes}
+    s = container.settings
+    return {"status": "ready", "version": s.version, "model": bundle.name, "source": bundle.source,
+            "classes": bundle.classes, "database": container.store.status(),
+            "business_rules": {"confidence_threshold": s.confidence_threshold, "margin_threshold": s.margin_threshold,
+                               "review_all_high": s.review_all_high}}
 
 
 @infra.get("/metrics", include_in_schema=False)

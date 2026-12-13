@@ -39,7 +39,8 @@ class Predictor:
     def __init__(self, registry: ModelRegistry, settings):
         self.registry, self.settings = registry, settings
 
-    def predict(self, X: pd.DataFrame) -> PredictionResult:
+    def predict(self, X: pd.DataFrame, record: bool = True) -> PredictionResult:
+        """`record=False` : recalcul (explain/report) qui ne doit pas gonfler les métriques de prédiction."""
         bundle = self.registry.get()
         start = time.perf_counter()
         proba = bundle.pipeline.predict_proba(X)[0]
@@ -50,6 +51,8 @@ class Predictor:
             probabilities[label] = float(p)
         result = apply_business_rules(probabilities, self.settings)
 
+        if not record:
+            return result
         category = X.iloc[0].get("categorie")
         PREDICTIONS.labels(risk_level=result.label, categorie=str(category) if pd.notna(category) else "inconnue").inc()
         PREDICTION_CONFIDENCE.observe(result.confidence)

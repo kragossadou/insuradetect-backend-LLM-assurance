@@ -19,6 +19,8 @@ class Event(str, Enum):
     APP_STOPPED = "app_stopped"
     MODEL_LOADED = "model_loaded"
     MODEL_LOAD_FAILED = "model_load_failed"
+    DATABASE_READY = "database_ready"
+    DATABASE_DISABLED = "database_disabled"
     PDF_RECEIVED = "pdf_received"
     EXTRACTION_SUCCEEDED = "extraction_succeeded"
     INVALID_REPORT = "invalid_report"
@@ -47,6 +49,9 @@ async def lifespan(app: FastAPI):
     container = Container.build(settings)
     app.state.container = container
     emit(Event.APP_STARTED, env=settings.env, cohere_model=settings.cohere_model)
+    container.store.init()
+    emit(Event.DATABASE_READY if container.store.state == "ok" else Event.DATABASE_DISABLED,
+         level="info" if container.store.state != "error" else "error", state=container.store.state, reason=container.store.reason)
 
     start = time.perf_counter()
     try:
@@ -58,4 +63,5 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         emit(Event.MODEL_LOAD_FAILED, level="error", reason=str(exc), error_type=type(exc).__name__)
     yield
+    container.store.close()
     emit(Event.APP_STOPPED)

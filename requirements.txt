@@ -18,7 +18,7 @@ reportlab==4.4.10
 scikit_learn==1.10.0
 scipy==1.18.1
 shap==0.47.2
-SQLAlchemy==1.4.54
+SQLAlchemy==2.0.36
 starlette==1.10.0
 uvicorn==0.57.0
 xgboost==3.4.1

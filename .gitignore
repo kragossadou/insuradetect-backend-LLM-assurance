@@ -5,6 +5,9 @@ __pycache__/
 artifacts/
 out/
 .pytest_cache/
+scripts/
+.vscode/
+src/
 
 # Folders
 artifacts/

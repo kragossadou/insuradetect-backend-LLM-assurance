@@ -7,7 +7,6 @@ lime==0.2.0.1
 matplotlib==3.11.2
 numpy==2.5.5
 openai==3.69.0
-pandas==3.1.2
 prometheus_client==0.20.0
 pydantic==2.14.4
 pydantic_settings==2.16.4
@@ -15,7 +14,6 @@ pypdf==7.4.0
 pytest==8.3.5
 python-dotenv==1.2.4
 reportlab==4.4.10
-scikit_learn==1.10.0
 scipy==1.18.1
 shap==0.47.2
 SQLAlchemy==2.0.36
@@ -23,3 +21,5 @@ starlette==1.10.0
 uvicorn==0.57.0
 xgboost==3.4.1
 python-multipart>=0.0.9
+scikit-learn==1.6.1
+pandas>=2.1,<3

@@ -202,6 +202,7 @@ def ready(container: Container = Depends(get_container)):
     s = container.settings
     return {"status": "ready", "version": s.version, "model": bundle.name, "source": bundle.source,
             "classes": bundle.classes, "database": container.store.status(),
+            "compatibility": {"trained_with": bundle.versions, "warnings": bundle.warnings},
             "business_rules": {"confidence_threshold": s.confidence_threshold, "margin_threshold": s.margin_threshold,
                                "review_all_high": s.review_all_high}}
 

@@ -10,6 +10,7 @@ ou directement un Pipeline scikit-learn.
 
 SÉCURITÉ : joblib/pickle exécute du code au chargement. Dépôt privé + HF_REVISION fixé sur un commit.
 """
+import re
 import sys
 import threading
 import time
@@ -19,6 +20,7 @@ from pathlib import Path
 
 import joblib
 import pandas as pd
+import sklearn
 
 from app.core.exceptions import ModelNotReadyError
 from app.core.features import MODEL_FEATURES, normalize_risk_label
@@ -39,6 +41,35 @@ class ModelBundle:
     source: str
     background: pd.DataFrame | None = None
     metrics: dict = field(default_factory=dict)
+    versions: dict = field(default_factory=dict)       # versions des bibliothèques à l'entraînement
+    warnings: list = field(default_factory=list)       # écarts de version non bloquants
+
+
+def recorded_sklearn_version(path) -> str | None:
+    """Version de scikit-learn ayant produit le fichier, lue dans le pickle SANS l'importer."""
+    try:
+        with open(path, "rb") as fh:
+            found = re.findall(rb"_sklearn_version[^0-9]{1,12}(\d+\.\d+(?:\.\d+)?)", fh.read())
+        return found[0].decode() if found else None
+    except OSError:
+        return None
+
+
+def version_hint(path) -> str:
+    """Explication actionnable quand le modèle ne se relit pas avec la version installée."""
+    recorded = recorded_sklearn_version(path) if path else None
+    if recorded and recorded != sklearn.__version__:
+        return (f" || Cause probable : modèle entraîné avec scikit-learn {recorded}, API sous {sklearn.__version__}. "
+                f"Épinglez scikit-learn=={recorded} dans requirements.txt puis redéployez (ou réentraînez le modèle avec la version de l'API).")
+    return ""
+
+
+def _installed_version(lib: str) -> str | None:
+    from importlib import metadata
+    try:
+        return metadata.version(lib)
+    except metadata.PackageNotFoundError:
+        return None
 
 
 def _register_legacy_pickle_modules() -> None:
@@ -101,12 +132,13 @@ class ModelRegistry:
         start = time.perf_counter()
         errors: list[str] = []
         for filename in self._candidates(settings):
+            path = None
             try:
                 path, source = self._resolve(settings, filename)
                 bundle = self._read(path, source)
                 self._warm_up(bundle)
             except Exception as exc:
-                errors.append(f"{filename or 'local'} : {type(exc).__name__}: {exc}")
+                errors.append(f"{filename or 'local'} : {type(exc).__name__}: {exc}{version_hint(path)}")
                 logger.warning("model_candidate_failed", extra={"event": "model_candidate_failed",
                                                                  "candidate": filename, "reason": errors[-1]})
                 continue
@@ -166,7 +198,12 @@ class ModelRegistry:
             classes = [normalize_risk_label(c) for c in raw_classes]
         except ValueError as exc:
             raise ModelNotReadyError(f"Classes du modèle incompatibles : {exc}") from exc
-        return ModelBundle(pipeline, classes, list(features), name, source, background, metrics)
+        versions = obj.get("versions", {}) if isinstance(obj, dict) else {}
+        if "scikit-learn" not in versions and recorded_sklearn_version(path):
+            versions = {**versions, "scikit-learn": recorded_sklearn_version(path)}
+        notes = [f"{lib} : entraîné avec {v}, installé {installed}" for lib, v in versions.items()
+                 if (installed := _installed_version(lib)) and installed != v and lib in ("scikit-learn", "xgboost", "lightgbm")]
+        return ModelBundle(pipeline, classes, list(features), name, source, background, metrics, versions, notes)
 
     @staticmethod
     def _warm_up(bundle: ModelBundle) -> None:

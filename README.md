@@ -1,113 +1,140 @@
 # InsuraFraud
 
-API FastAPI de détection des risques dans l'assurance (backend de l'interface InsuraDetect).
-PDF d'expertise → variables (Cohere) → validation → prédiction du risque → explicabilité (SHAP/LIME) → rapport PDF.
+**API de détection et d'analyse des risques de fraude dans l'assurance.**
 
-* [ ] Parcours utilisateur
+`Production` · `v1.0.0` · `Python 3.12` · `FastAPI`
 
-1. [ ] L'utilisateur téléverse le rapport PDF → **`POST /api/v1/analyze`** : extraction, validation, prédiction, SHAP et LIME s'enchaînent en arrière-plan ; la réponse contient `extraction`, `prediction` (type de risque, probabilités, variables) et `explanation`.
-2. [ ] Il demande le rapport → **`POST /api/v1/report`** avec `{"variables": <prediction.variables>}` → PDF d'aide à la décision.
+---
 
-Les endpoints `/extract`, `/predict`, `/predict/variables`, `/explain` restent disponibles (étapes séparées, documentation, intégrations).
+## Contexte et périmètre
 
-## Flux d'un PDF
+InsuraFraud transforme un rapport d'expertise d'assurance (PDF) en une évaluation de risque explicable : niveau de risque (faible, modéré, élevé), probabilité par classe, facteurs d'influence (SHAP, LIME) et rapport PDF d'aide à la décision.
 
-`extractor_var_report` (texte → nettoyage → Cohere → règle « moitié + 1 ») → `schemas` (validation) →
-`data_transformer` (traitement par type) → `preprocessor` (pipeline sklearn, dans le modèle) →
-`model_loader` / `predictor` (classe + probabilités + règles métier) → `output` → `explain` → `report_generator`.
+C'est un outil d'aide à la décision : tout dossier à risque élevé, ou dont le résultat est jugé fragile, est orienté vers une validation humaine.
 
-## Structure
+| Dans le périmètre livré | Hors périmètre |
+|---|---|
+| API de serving (FastAPI) | Entraînement du modèle (réalisé à part) |
+| Persistance PostgreSQL des analyses | InsuraDetect, interface de démonstration |
+| Observabilité (Prometheus, Blackbox, Grafana, logs structurés) | |
 
-```
-app/
-  main.py                      assemble l'application (CORS, middleware, erreurs, routes)
-  core/    config.py features.py exceptions.py container.py
-  schemas/ schemas.py          contrat d'entrée/sortie + règle de validité
-  extractor/ extractor_var_report.py
-  processing/ data_transformer.py preprocessor.py
-  model/   model_loader.py predictor.py
-  output/  output.py
-  explain/ explain.py
-  report/  report_generator.py
-  events/  event.py            événements métier + démarrage/arrêt
-  monitor/ metrics.py logging_config.py middleware.py
-  router/  router.py
-scripts/train.py               entraînement + publication sur Hugging Face
-tests/                         tests de bout en bout (Cohere simulé)
-```
+## Architecture
 
-## Démarrage
+![Architecture simplifiée d'InsuraFraud](docs/architecture.png)
 
-```bash
-pip install -r requirements.txt
-cp .env.example .env                       # renseigner COHERE_API_KEY et le modèle
-# renseigner HF_TOKEN et HF_REPO_ID dans .env (jamais dans le code), puis :
-python -m scripts.train --data out/labels.csv       # entraîne 4 modèles, garde les 2 meilleurs, les envoie sur Hugging Face
-python -m scripts.train --data out/labels.csv --no-upload   # entraînement local seulement
-python -m uvicorn app.main:app --reload    # ou : python run.py  (toujours depuis la racine du projet)
-#                                            docs : http://localhost:8000/docs
-pytest
-```
+Flux d'une analyse :
 
-## Endpoints (`/api/v1`)
+1. **Contrôle du fichier** : PDF uniquement (signature vérifiée), taille limitée.
+2. **Extraction du texte** puis nettoyage.
+3. **Extraction des variables par LLM** (Cohere), sortie JSON stricte.
+4. **Validation** : au moins 8 des 13 variables de contenu doivent être présentes, sinon le document est rejeté comme n'étant pas un rapport d'expertise (HTTP 422).
+5. **Prédiction** : probabilité par classe et règles métier.
+6. **Explicabilité** : SHAP et LIME sur la prédiction.
+7. **Persistance** : enregistrement PostgreSQL après l'envoi de la réponse (non bloquant).
 
-| Méthode | Route                                 | Rôle                                                                        |
-| -------- | ------------------------------------- | ---------------------------------------------------------------------------- |
-| POST     | **`/analyze`**                | **PDF → extraction + prédiction + explication (endpoint principal)** |
-| POST     | `/analyze/variables`                | JSON → prédiction + explication                                            |
-| POST     | `/extract`                          | PDF → JSON des variables (+ contrôle « bon rapport »)                    |
-| POST     | `/predict`                          | PDF → extraction → prédiction                                             |
-| POST     | `/predict/variables`                | JSON de variables → prédiction                                             |
-| POST     | `/explain`                          | JSON → SHAP et/ou LIME (`method`, `top_k`)                              |
-| POST     | `/report`                           | JSON → rapport PDF d'aide à la décision                                   |
-| GET      | `/health`, `/ready`, `/metrics` | liveness, readiness (modèle), Prometheus                                    |
+## Capacités
 
-Règle de validité : 15 variables → **8 minimum** (15 // 2 + 1) parmi les 13 lues dans le texte
-(`mots` et `fichier` sont calculées par le code et ne comptent pas). Sinon : HTTP 422, code `invalid_report`.
-Erreurs : `{"error": {"code", "message", "details", "request_id"}}`.
+- **Contrat de données strict** : 15 variables validées par Pydantic (catégorie, sous-type, région, date et montant du sinistre, qualité des preuves, plainte, anomalies, avis de l'expert, etc.), plus les pièces jointes.
+- **Prédiction à trois niveaux** : `FAIBLE`, `MODERE`, `ELEVE`, avec la probabilité de chaque classe.
+- **Règles métier configurables** : revue humaine si la confiance est inférieure à 60 %, si l'écart entre les deux niveaux les plus probables est inférieur à 15 points, et systématiquement pour le risque élevé.
+- **Explicabilité** : SHAP (TreeExplainer pour les modèles à arbres, explainers linéaire ou noyau sinon) et LIME tabulaire.
+- **Rapport PDF** d'aide à la décision : résultat, contributions SHAP/LIME, recommandations.
+- **Résilience** : une panne de base de données ou d'explicabilité n'empêche jamais de renvoyer une prédiction.
+
+## API
+
+Documentation interactive : `/docs` (OpenAPI).
+
+| Méthode | Route | Rôle |
+|---|---|---|
+| `POST` | `/api/v1/analyze` | **Endpoint principal** : PDF vers extraction, prédiction et explication |
+| `POST` | `/api/v1/analyze/variables` | Idem à partir de variables JSON |
+| `POST` | `/api/v1/report` | Rapport PDF d'aide à la décision |
+| `POST` | `/api/v1/explain` | Explication SHAP et/ou LIME (`method`, `top_k`) |
+| `GET` | `/api/v1/dashboard/summary` | Totaux par niveau de risque et dossiers à surveiller |
+| `POST` | `/api/v1/extract`, `/predict`, `/predict/variables` | Étapes séparées (intégrations) |
+| `GET` | `/health`, `/ready`, `/metrics` | Liveness, readiness (modèle, base, versions), métriques Prometheus |
+
+Erreurs normalisées : `{"error": {"code", "message", "details", "request_id"}}`. Chaque réponse porte un en-tête `X-Request-ID`, repris dans les logs.
+
+## Modèle et gouvernance
+
+- **Hugging Face Hub** : dépôt privé hébergeant les deux meilleurs modèles de l'entraînement (classement par F1 macro) : `model_bundle.joblib` et `model_bundle_second.joblib`. Les versions des bibliothèques d'entraînement sont mémorisées avec le modèle (`requirements-model.txt`).
+- **Chargement au démarrage** depuis le Hub (révision configurable) avec test de prédiction à blanc. Si le meilleur modèle est inutilisable, le second est chargé. En cas d'échec, l'API réessaie seule et `/ready` expose le motif exact.
+- **Compatibilité** : le modèle sérialisé exige la version de scikit-learn utilisée à l'entraînement (épinglée dans `requirements.txt`).
+- **Entraînement** (`scripts/train.py`) : scikit-learn, XGBoost, LightGBM et Random Forest, sur le jeu de données des dossiers étiquetés. Prétraitement : imputation médiane, normalisation robuste, encodage one-hot, TF-IDF, extraction de composantes de date, binarisation multi-étiquettes.
+- Les colonnes `id`, `fichier`, `score` et `label` sont exclues des variables explicatives (fuite de la cible).
+
+## Données et persistance
+
+Chaque analyse est enregistrée dans la table PostgreSQL `predictions` : variables du rapport, probabilités, modèle utilisé, contributions SHAP/LIME, métadonnées d'extraction, empreinte du contenu (détection des doublons) et colonne `verified_label` réservée à la relecture humaine.
+
+`scripts/export_training_data.py` produit un CSV au format d'entraînement. La cible exportée est la valeur relue (`verified_label`) ou, à défaut, le verdict de l'expert lu dans le rapport ; la prédiction du modèle n'est jamais utilisée comme cible. Les PDF ne sont pas conservés.
 
 ## Observabilité
 
-Métriques (préfixe `insurafraud_`) :
+| Composant | Contenu |
+|---|---|
+| **Prometheus** | Métriques `insurafraud_*` : trafic et latence HTTP, erreurs, prédictions par niveau, confiance, revue manuelle, extraction et LLM, SHAP/LIME, rapports, écritures en base, état du modèle |
+| **Blackbox exporter** | Sondes `/health` et `/ready`, temps de réponse, validité du certificat HTTPS |
+| **Grafana** | Tableau de bord provisionné (disponibilité, trafic, risques, extraction, explicabilité, base) |
+| **Alertes** | 10 règles : API injoignable, modèle non chargé, taux de 5xx, analyse lente, erreurs LLM, échec de sauvegarde, certificat |
+| **Logs** | JSON sur stdout, prêts pour EFK (`@timestamp`, `level`, `event`, `request_id`, `duration_ms`, `dossier_id`, `risk_level`, etc.) |
 
-- **Analyse complète** : `analysis_duration_seconds`, `analyses_total{status=success|invalid_report|error}`
-- **Latence/HTTP** : `http_request_duration_seconds{method,endpoint}`, `http_requests_total{method,endpoint,status}`, `http_requests_in_progress`, `api_errors_total{code}`
-- **Extraction** : `extraction_duration_seconds`, `extractions_total{status=success|invalid_report|error}`, `extraction_variables_found`, `cohere_request_duration_seconds`, `cohere_requests_total{status}`
-- **Prédiction** : `prediction_duration_seconds`, `predictions_total{risk_level,categorie}`, `prediction_confidence`, `manual_review_total{reason}`
-- **Explicabilité/rapport** : `explanation_duration_seconds{method}`, `explanations_total{method,status}`, `report_generation_duration_seconds`, `reports_total{status}`
-- **Modèle** : `model_loaded`, `model_info{name,source}`, `model_load_duration_seconds`
+La configuration se trouve dans `monitoring/` (`monitoring/stack/` pour Prometheus, Blackbox et Grafana).
 
-Requêtes PromQL pour Grafana :
+## Configuration
 
-```promql
-histogram_quantile(0.95, sum by (le, endpoint) (rate(insurafraud_http_request_duration_seconds_bucket[5m])))   # latence p95
-sum(rate(insurafraud_http_requests_total{status=~"5.."}[5m])) / sum(rate(insurafraud_http_requests_total[5m])) # taux d'erreur
-sum by (risk_level) (increase(insurafraud_predictions_total[1h]))                                              # répartition des risques
-sum(rate(insurafraud_manual_review_total[1h])) / sum(rate(insurafraud_predictions_total[1h]))                  # taux de revue manuelle
-sum(increase(insurafraud_extractions_total{status="invalid_report"}[1h])) / sum(increase(insurafraud_extractions_total[1h]))  # PDF rejetés
-histogram_quantile(0.5, rate(insurafraud_prediction_confidence_bucket[1h]))                                    # dérive de confiance
+Toute la configuration passe par variables d'environnement (modèle fourni : `.env.example`).
+
+| Variable | Rôle |
+|---|---|
+| `COHERE_API_KEY`, `COHERE_MODEL` | Extraction des variables par LLM |
+| `HF_REPO_ID`, `HF_FILENAME`, `HF_FALLBACK_FILENAME`, `HF_REVISION`, `HF_TOKEN` | Modèle sur Hugging Face |
+| `DATABASE_URL` | PostgreSQL (vide : sauvegarde désactivée) |
+| `CORS_ORIGINS` | Origines autorisées (adresse exacte de l'interface cliente) |
+| `CONFIDENCE_THRESHOLD`, `MARGIN_THRESHOLD`, `REVIEW_ALL_HIGH` | Règles métier |
+| `MAX_UPLOAD_MB`, `LOG_LEVEL`, `ENV` | Exploitation |
+| `MODEL_LOCAL_PATH` | Fichier modèle local (développement uniquement) |
+
+## Exploitation
+
+- **Santé** : `/health` (processus) et `/ready` (modèle chargé, état de la base, versions d'entraînement). Un modèle absent renvoie 503 avec `details.reason`.
+- **Mise à jour du modèle** : entraînement hors production, publication sur le Hub, report des versions de `requirements-model.txt` dans `requirements.txt`, puis redéploiement avec reconstruction complète des dépendances.
+- **Diagnostic** : `python -m scripts.check_model` contrôle la configuration, l'accès au dépôt, le chargement et une prédiction.
+- **Mise à l'échelle** : un worker par instance (les métriques Prometheus sont locales au processus).
+
+## Sécurité et limites connues
+
+- **Pas d'authentification applicative** : l'API doit être placée derrière une passerelle, un WAF ou un contrôle d'accès avant toute exposition à des tiers. Le CORS est restreint aux origines configurées.
+- **Données transmises au LLM** : le texte nettoyé du rapport est envoyé au fournisseur du LLM. Le cadre contractuel et réglementaire (dont RGPD) doit être validé ; aucune anonymisation n'est appliquée.
+- **Modèle sérialisé (joblib/pickle)** : exécute du code au chargement. Dépôt privé, révision figée en production et jeton en lecture seule recommandés.
+- **`/metrics`** est public et ne contient que des compteurs agrégés.
+- **Variable `risque_fraude`** : avis de l'expert lu dans le rapport, fortement corrélé au verdict. À réévaluer si la prédiction doit être indépendante de cet avis.
+- **Entrées** : PDF textuels uniquement (les scans sans texte sont rejetés), 10 Mo maximum par défaut.
+
+## Stack
+
+Python 3.12 · FastAPI · Pydantic v2 · scikit-learn 1.6 · XGBoost · LightGBM · SHAP · LIME · pypdf · ReportLab · SQLAlchemy 2 + psycopg 3 · PostgreSQL · Hugging Face Hub · Cohere · prometheus-client · Prometheus · Blackbox exporter · Grafana · Docker
+
+## Structure du dépôt
+
 ```
-
-Alertes suggérées : `insurafraud_model_loaded == 0`, p95 d'extraction > 20 s, taux 5xx > 2 %, hausse brutale de `invalid_report`.
-
-Logs JSON sur stdout (collectés par Fluent Bit/Fluentd → Elasticsearch → Kibana). Clés :
-`@timestamp, level, service, env, version, logger, event, message, request_id, method, endpoint, path, status_code, duration_ms, client_ip, dossier_id, risk_level, confidence, probabilities, variables_found, pages, file_name, size_kb, model, source, reasons, error_code, error.type, error.message, error.stack_trace`.
-Événements (`event`) : `app_started, model_loaded, model_load_failed, pdf_received, extraction_succeeded, invalid_report, extraction_failed, prediction_done, manual_review_required, explanation_done, report_generated, http_request, api_error, unhandled_exception`.
-`X-Request-ID` est renvoyé dans chaque réponse et repris dans les logs.
-
-## Si « le modèle n'est pas chargé »
-
-1. Lancer `python -m scripts.check_model` : il teste `.env`, le dépôt Hugging Face, les fichiers, le chargement et une prédiction, et dit quoi corriger.
-2. `GET /ready` renvoie 503 avec le motif exact (`error.details.reason`). L'API réessaie seule de charger le modèle à chaque requête (au plus toutes les 15 s).
-3. Causes fréquentes : `.env` absent ou `HF_REPO_ID` non modifié ; dépôt privé sans `HF_TOKEN` ; noms de fichiers différents de `HF_FILENAME` / `HF_FALLBACK_FILENAME` ; versions de scikit-learn / xgboost / lightgbm différentes entre l'entraînement et l'API.
-
-## Points d'attention
-
-- **Modèles sur Hugging Face** : `model_bundle.joblib` (meilleur F1 macro) et `model_bundle_second.joblib` (2e). L'API charge le premier ; s'il échoue, elle charge le second (voir `model_loader.py`). `MODEL_LOCAL_PATH` permet de forcer un fichier local en développement.
-- **Pickle** : le modèle joblib exécute du code au chargement. Dépôt Hugging Face privé, `HF_REVISION` fixé sur un commit.
-- **Variables du modèle** : `id`, `fichier`, `score`, `label` sont exclues des variables explicatives (fuite de la cible).
-  `risque_fraude` est conservée mais très corrélée au verdict : à retirer de `NUMERIC/CATEGORICAL_FEATURES` si vous voulez une prédiction indépendante de l'avis de l'expert.
-- **LIME** requiert la clé `background` dans le modèle (ajoutée par `scripts/train.py`).
-- **Authentification** : non incluse ; à placer devant l'API (passerelle ou dépendance FastAPI) avant mise en production.
-- **Jeton Hugging Face** : uniquement via `HF_TOKEN` (variable d'environnement ou `.env`). Un jeton collé dans du code ou une conversation doit être révoqué.
-- **Plusieurs workers** : utilisez un worker par conteneur, ou configurez `PROMETHEUS_MULTIPROC_DIR`.
+app/
+  main.py              assemblage de l'application
+  core/                configuration, contrat de variables, erreurs, conteneur
+  schemas/             validation des entrées et contrat de l'API
+  extractor/           PDF, texte, variables (LLM), contrôle de validité
+  processing/          traitement par type de variable, prétraitement scikit-learn
+  model/               chargement du modèle, prédiction et règles métier
+  explain/             SHAP et LIME
+  report/              génération du rapport PDF
+  output/              réponses normalisées
+  db/                  modèle et accès PostgreSQL
+  events/              événements métier, cycle de vie
+  monitor/             métriques, logs structurés, middleware
+  router/              endpoints
+scripts/               entraînement, diagnostic, export des données
+monitoring/            Prometheus, Blackbox, Grafana, alertes
+tests/                 tests automatisés (pytest)
+```
